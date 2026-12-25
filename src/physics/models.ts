@@ -678,3 +678,270 @@ export function generateTruthTable(circuitId: CircuitId): TruthTableRow[] {
   }
   return rows;
 }
+
+
+// ============================================================================
+// MOSFET Channel Pinch-Off & Output Family Engine (v2.0)
+// ============================================================================
+
+export type MosfetType = "NMOS" | "PMOS";
+
+export interface MosfetOperatingInput {
+  type: MosfetType;
+  vgsV: number; // magnitude 0..3.0 V
+  vdsV: number; // magnitude 0..3.0 V
+  vthV?: number; // default 0.55 V
+  wOverL?: number; // aspect ratio 1..16 (default 4)
+  lambda?: number; // channel-length modulation 1/V (default 0.06)
+}
+
+export interface MosfetOperatingResult {
+  type: MosfetType;
+  vgsV: number;
+  vdsV: number;
+  vthV: number;
+  wOverL: number;
+  vovV: number; // overdrive voltage max(0, vgs - vth)
+  vdsSatV: number; // saturation boundary
+  region: MosRegion;
+  regionLabel: string;
+  pinchedOff: boolean;
+  idMa: number; // drain current in mA
+  gmMs: number; // transconductance in mS
+  powerMw: number; // instantaneous power in mW
+}
+
+const KP_NMOS_MA_V2 = 0.28; // mA / V^2 (realistic compact lab reference)
+const KP_PMOS_MA_V2 = 0.14; // hole mobility ~ 0.5x electron mobility
+
+export function computeMosfetOperatingPoint(input: MosfetOperatingInput): MosfetOperatingResult {
+  const type = input.type;
+  const vgsV = clamp(input.vgsV, 0, 3.0);
+  const vdsV = clamp(input.vdsV, 0, 3.0);
+  const vthV = clamp(input.vthV ?? 0.55, 0.2, 1.5);
+  const wOverL = clamp(input.wOverL ?? 4, 1, 16);
+  const lambda = clamp(input.lambda ?? 0.06, 0, 0.2);
+
+  const kp = type === "NMOS" ? KP_NMOS_MA_V2 : KP_PMOS_MA_V2;
+  const k = kp * wOverL;
+  const vovV = Math.max(0, vgsV - vthV);
+  const vdsSatV = vovV;
+
+  let region: MosRegion;
+  let regionLabel: string;
+  let idMa: number;
+  let gmMs: number;
+  let pinchedOff: boolean;
+
+  if (vovV <= 0.001) {
+    region = "cutoff";
+    regionLabel = "截止区 (Cutoff)";
+    idMa = 0;
+    gmMs = 0;
+    pinchedOff = false;
+  } else if (vdsV < vovV) {
+    region = "linear";
+    regionLabel = "线性区 / 三极管区 (Linear)";
+    idMa = k * (vovV * vdsV - 0.5 * vdsV * vdsV) * (1 + lambda * vdsV);
+    gmMs = k * vdsV * (1 + lambda * vdsV);
+    pinchedOff = false;
+  } else {
+    region = "saturation";
+    regionLabel = "饱和区 / 夹断区 (Saturation)";
+    idMa = 0.5 * k * vovV * vovV * (1 + lambda * vdsV);
+    gmMs = k * vovV * (1 + lambda * vdsV);
+    pinchedOff = true;
+  }
+
+  return {
+    type,
+    vgsV: Number(vgsV.toFixed(3)),
+    vdsV: Number(vdsV.toFixed(3)),
+    vthV: Number(vthV.toFixed(3)),
+    wOverL: Number(wOverL.toFixed(2)),
+    vovV: Number(vovV.toFixed(3)),
+    vdsSatV: Number(vdsSatV.toFixed(3)),
+    region,
+    regionLabel,
+    pinchedOff,
+    idMa: Number(idMa.toFixed(4)),
+    gmMs: Number(gmMs.toFixed(4)),
+    powerMw: Number((idMa * vdsV).toFixed(4)),
+  };
+}
+
+export function sweepMosfetFamily(params: {
+  type: MosfetType;
+  vthV?: number;
+  wOverL?: number;
+  lambda?: number;
+  vgsList?: number[];
+  steps?: number;
+}): Array<{ vgs: number; points: Array<{ vds: number; id: number }> }> {
+  const vgsList = params.vgsList ?? [0.8, 1.2, 1.6, 2.0, 2.4];
+  const steps = params.steps ?? 60;
+  return vgsList.map((vgs) => {
+    const points: Array<{ vds: number; id: number }> = [];
+    for (let i = 0; i <= steps; i++) {
+      const vds = (3.0 * i) / steps;
+      const op = computeMosfetOperatingPoint({
+        type: params.type,
+        vgsV: vgs,
+        vdsV: vds,
+        vthV: params.vthV,
+        wOverL: params.wOverL,
+        lambda: params.lambda,
+      });
+      points.push({ vds: Number(vds.toFixed(3)), id: op.idMa });
+    }
+    return { vgs, points };
+  });
+}
+
+/**
+ * Computes normalized inversion-layer thickness [0..1] along the channel x in [0..1]
+ * from source (x=0) to drain (x=1). Reaches 0 at the pinch-off point when vds >= vgs - vth.
+ */
+export function computeChannelProfile(input: {
+  vgsV: number;
+  vdsV: number;
+  vthV?: number;
+  samples?: number;
+}): Array<{ x: number; depth: number }> {
+  const vthV = input.vthV ?? 0.55;
+  const vov = Math.max(0, input.vgsV - vthV);
+  const samples = Math.max(8, input.samples ?? 24);
+  if (vov <= 0.001) {
+    return Array.from({ length: samples + 1 }, (_, i) => ({ x: i / samples, depth: 0 }));
+  }
+
+  const maxDepthRef = Math.max(0.5, 3.0 - vthV);
+  const vdsEff = Math.min(input.vdsV, vov);
+  // Pinch-off point drifts slightly toward source as vds exceeds vov (CLM visualization)
+  const excess = Math.max(0, input.vdsV - vov);
+  const pinchX = input.vdsV >= vov ? clamp(1 - excess * 0.14, 0.58, 1) : 1;
+
+  const profile: Array<{ x: number; depth: number }> = [];
+  for (let i = 0; i <= samples; i++) {
+    const x = i / samples;
+    if (x >= pinchX && input.vdsV >= vov) {
+      profile.push({ x: Number(x.toFixed(3)), depth: 0 });
+    } else {
+      const localFrac = pinchX > 0 ? Math.min(1, x / pinchX) : 1;
+      const localV = Math.max(0, vov - localFrac * vdsEff);
+      const depth = clamp(localV / maxDepthRef, 0, 1);
+      profile.push({ x: Number(x.toFixed(3)), depth: Number(depth.toFixed(4)) });
+    }
+  }
+  return profile;
+}
+
+// ============================================================================
+// Digital Timing Waveform Simulator (Rising-Edge Sequential Logic, v2.0)
+// ============================================================================
+
+export type TimingCircuitId = "DFF" | "TFF" | "COUNTER_4BIT" | "SHIFT_REG_4BIT";
+
+export interface TimingCircuitSpec {
+  id: TimingCircuitId;
+  nameZh: string;
+  inputLabel: string;
+  description: string;
+  outputs: string[];
+}
+
+export const TIMING_CIRCUITS: TimingCircuitSpec[] = [
+  {
+    id: "DFF",
+    nameZh: "D 触发器 (DFF)",
+    inputLabel: "D",
+    description: "在每个时钟 CLK 上升沿捕获输入 D 的电平并锁存至输出 Q（同步清零 RST）。",
+    outputs: ["Q"],
+  },
+  {
+    id: "TFF",
+    nameZh: "T 触发器 (TFF)",
+    inputLabel: "T",
+    description: "CLK 上升沿到来时，若 T=1 则输出 Q 翻转，若 T=0 则保持不变（二分频核心）。",
+    outputs: ["Q"],
+  },
+  {
+    id: "COUNTER_4BIT",
+    nameZh: "4 位同步计数器",
+    inputLabel: "EN",
+    description: "当使能 EN=1 时，每个 CLK 上升沿计数值 +1，循环 0..15，输出 Q3..Q0。",
+    outputs: ["Q3", "Q2", "Q1", "Q0"],
+  },
+  {
+    id: "SHIFT_REG_4BIT",
+    nameZh: "4 位移位寄存器",
+    inputLabel: "SI",
+    description: "串行输入 SI 在每个上升沿从 Q0 逐级右移至 Q3（SIPO 串并转换基础）。",
+    outputs: ["Q0", "Q1", "Q2", "Q3"],
+  },
+];
+
+export interface TimingSimulationResult {
+  circuitId: TimingCircuitId;
+  cycles: number;
+  clk: Array<0 | 1>; // sampled at half-cycle resolution: length = cycles * 2
+  inputBits: Array<0 | 1>; // length = cycles
+  resetBits: Array<0 | 1>; // length = cycles
+  outputs: Record<string, Array<0 | 1>>; // length = cycles (state after rising edge i)
+  countValues: number[]; // decimal state for counter/shift views
+}
+
+export function simulateTimingWaveform(input: {
+  circuitId: TimingCircuitId;
+  cycles?: number;
+  inputBits: Array<0 | 1>;
+  resetBits?: Array<0 | 1>;
+}): TimingSimulationResult {
+  const cycles = clamp(Math.round(input.cycles ?? input.inputBits.length), 4, 16);
+  const inBits: Array<0 | 1> = Array.from({ length: cycles }, (_, i) => (input.inputBits[i] ? 1 : 0));
+  const rstBits: Array<0 | 1> = Array.from({ length: cycles }, (_, i) => (input.resetBits?.[i] ? 1 : 0));
+  const clk: Array<0 | 1> = Array.from({ length: cycles * 2 }, (_, i) => (i % 2 === 0 ? 1 : 0));
+
+  const spec = TIMING_CIRCUITS.find((c) => c.id === input.circuitId) ?? TIMING_CIRCUITS[0];
+  const outputs: Record<string, Array<0 | 1>> = {};
+  for (const name of spec.outputs) outputs[name] = [];
+  const countValues: number[] = [];
+
+  let q = 0;
+  let counter = 0;
+  let shift = [0, 0, 0, 0];
+
+  for (let c = 0; c < cycles; c++) {
+    const inp = inBits[c];
+    const rst = rstBits[c];
+
+    if (input.circuitId === "DFF") {
+      q = rst ? 0 : inp;
+      outputs.Q.push(q as 0 | 1);
+      countValues.push(q);
+    } else if (input.circuitId === "TFF") {
+      if (rst) q = 0;
+      else if (inp === 1) q = q ? 0 : 1;
+      outputs.Q.push(q as 0 | 1);
+      countValues.push(q);
+    } else if (input.circuitId === "COUNTER_4BIT") {
+      if (rst) counter = 0;
+      else if (inp === 1) counter = (counter + 1) & 0x0f;
+      outputs.Q3.push(((counter >> 3) & 1) as 0 | 1);
+      outputs.Q2.push(((counter >> 2) & 1) as 0 | 1);
+      outputs.Q1.push(((counter >> 1) & 1) as 0 | 1);
+      outputs.Q0.push((counter & 1) as 0 | 1);
+      countValues.push(counter);
+    } else {
+      if (rst) shift = [0, 0, 0, 0];
+      else shift = [inp, shift[0], shift[1], shift[2]];
+      outputs.Q0.push(shift[0] as 0 | 1);
+      outputs.Q1.push(shift[1] as 0 | 1);
+      outputs.Q2.push(shift[2] as 0 | 1);
+      outputs.Q3.push(shift[3] as 0 | 1);
+      countValues.push((shift[3] << 3) | (shift[2] << 2) | (shift[1] << 1) | shift[0]);
+    }
+  }
+
+  return { circuitId: input.circuitId, cycles, clk, inputBits: inBits, resetBits: rstBits, outputs, countValues };
+}

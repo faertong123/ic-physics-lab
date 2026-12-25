@@ -8,6 +8,10 @@ import {
   evaluateCircuit,
   generateTruthTable,
   FABRICATION_STEPS,
+  computeMosfetOperatingPoint,
+  sweepMosfetFamily,
+  computeChannelProfile,
+  simulateTimingWaveform,
 } from "../src/physics/models.ts";
 
 test("PN junction: Si vs Ge knee voltage and depletion behavior", () => {
@@ -92,4 +96,74 @@ test("Digital logic: Full Adder, MUX, and SR Latch truth tables match textbook s
   assert.deepEqual(evaluateCircuit("SR_LATCH", { S: 0, R: 1 }, 1).outputs, { Q: 0, Qn: 1 });
   const forbid = evaluateCircuit("SR_LATCH", { S: 1, R: 1 }, 1);
   assert.ok(forbid.warning && forbid.warning.includes("禁用态"));
+});
+
+
+test("MOSFET: cutoff, linear, and saturation regions match square-law theory", () => {
+  const cutoff = computeMosfetOperatingPoint({ type: "NMOS", vgsV: 0.4, vdsV: 1.5, vthV: 0.55, wOverL: 4 });
+  const linear = computeMosfetOperatingPoint({ type: "NMOS", vgsV: 2.0, vdsV: 0.5, vthV: 0.55, wOverL: 4 });
+  const sat = computeMosfetOperatingPoint({ type: "NMOS", vgsV: 2.0, vdsV: 2.2, vthV: 0.55, wOverL: 4 });
+
+  assert.equal(cutoff.region, "cutoff");
+  assert.equal(cutoff.idMa, 0);
+  assert.equal(linear.region, "linear");
+  assert.equal(linear.pinchedOff, false);
+  assert.equal(sat.region, "saturation");
+  assert.equal(sat.pinchedOff, true);
+  assert.ok(sat.idMa > linear.idMa, "Higher Vds should yield higher current");
+  assert.ok(sat.gmMs > 0, "Saturation transconductance must be positive");
+});
+
+test("MOSFET: PMOS mobility yields lower current than NMOS at same geometry", () => {
+  const nmos = computeMosfetOperatingPoint({ type: "NMOS", vgsV: 2.0, vdsV: 2.0, wOverL: 6 });
+  const pmos = computeMosfetOperatingPoint({ type: "PMOS", vgsV: 2.0, vdsV: 2.0, wOverL: 6 });
+  assert.ok(nmos.idMa > pmos.idMa * 1.8);
+
+  const family = sweepMosfetFamily({ type: "NMOS", vgsList: [1.0, 1.8, 2.4], steps: 20 });
+  assert.equal(family.length, 3);
+  assert.equal(family[0].points.length, 21);
+});
+
+test("MOSFET channel profile tapers linearly and reaches zero at pinch-off", () => {
+  const off = computeChannelProfile({ vgsV: 0.3, vdsV: 1.0, vthV: 0.55, samples: 10 });
+  assert.ok(off.every((p) => p.depth === 0));
+
+  const sat = computeChannelProfile({ vgsV: 2.0, vdsV: 2.5, vthV: 0.55, samples: 20 });
+  assert.ok(sat[0].depth > 0.4, "Source end must have strong inversion layer");
+  assert.equal(sat[sat.length - 1].depth, 0, "Drain end must pinch off to zero in saturation");
+});
+
+test("Timing waveform: DFF and TFF respond strictly to rising clock edges and sync reset", () => {
+  const dff = simulateTimingWaveform({
+    circuitId: "DFF",
+    inputBits: [1, 0, 1, 1, 0, 0],
+    resetBits: [0, 0, 0, 1, 0, 0],
+  });
+  assert.deepEqual(dff.outputs.Q, [1, 0, 1, 0, 0, 0]);
+
+  const tff = simulateTimingWaveform({
+    circuitId: "TFF",
+    inputBits: [1, 1, 0, 1, 1, 1],
+    resetBits: [0, 0, 0, 0, 1, 0],
+  });
+  assert.deepEqual(tff.outputs.Q, [1, 0, 0, 1, 0, 1]);
+});
+
+test("Timing waveform: 4-bit counter and shift register advance properly", () => {
+  const cnt = simulateTimingWaveform({
+    circuitId: "COUNTER_4BIT",
+    inputBits: [1, 1, 1, 0, 1, 1],
+    resetBits: [0, 0, 0, 0, 0, 1],
+  });
+  assert.deepEqual(cnt.countValues, [1, 2, 3, 3, 4, 0]);
+
+  const sr = simulateTimingWaveform({
+    circuitId: "SHIFT_REG_4BIT",
+    inputBits: [1, 0, 1, 1, 0],
+    resetBits: [0, 0, 0, 0, 0],
+  });
+  assert.deepEqual(sr.outputs.Q0, [1, 0, 1, 1, 0]);
+  assert.deepEqual(sr.outputs.Q1, [0, 1, 0, 1, 1]);
+  assert.deepEqual(sr.outputs.Q2, [0, 0, 1, 0, 1]);
+  assert.deepEqual(sr.outputs.Q3, [0, 0, 0, 1, 0]);
 });
